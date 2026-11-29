@@ -16,6 +16,8 @@ description: >-
 
 **核心原则：不要逆向抖音签名（`a_bogus` / `X-Bogus` / `verifyFp`）。让真实 Chrome 自己发合法请求，你只负责拦截响应。**
 
+**第二原则：优先复用已经登录的浏览器。** 未登录状态下接口只放行首屏 19 条（`has_more:1` 但永不翻页），很容易被误判成"页面到底了"。所以第一步先看本机有没有开着调试端口的 Chrome：有就直接 CDP 接管，登录态现成、不用扫码；没有再回落到持久化 profile 手动登录一次。判断与实现见 `scripts/lib_browser.js`。
+
 抖音 Web 端所有数据接口都带动态签名和风控。直接 `curl` / `fetch` / WebFetch 一律失败（网络错误、403、空响应）。但当主页在真实 Chrome 里正常打开时，页面会带着合法签名请求作品列表接口——在旁边监听网络响应就能拿到干净的结构化 JSON。
 
 **必须具备 4 项能力，缺一不可：**
@@ -35,6 +37,7 @@ description: >-
 |---|---|
 | 首次跑通一条短视频链路 | `references/pipeline.md` |
 | 批量采集 + 转写 + 成文 | `references/pipeline.md` + `references/article-template.md` |
+| 一批 ≥12 条 / 总时长 ≥3 小时，要并行出稿 | `references/parallel-writing.md` |
 | 遇到报错、下载到 0KB、转写解析不出内容 | `references/pitfalls.md` |
 | ASR 专有名词错了要校正 | `references/asr-corrections.md` |
 | 要按周合并短评 / 设计成文粒度 | `references/article-template.md` |
@@ -64,17 +67,26 @@ node scripts/resolve_user.js <抖音号>
 ### Step 2 · 抓作品列表（最关键）
 
 ```bash
-npm install playwright-core   # 首次
-node scripts/fetch_posts.js <sec_uid> [输出文件]
+npm install playwright-core   # 首次，仅 2MB，不下载 Chromium（复用本机 Chrome）
+node scripts/fetch_posts.js <sec_uid> [输出文件] [--cdp|--no-cdp|--cdp-only]
 # 例：node scripts/fetch_posts.js MS4wLjABAAAA... posts.json
 ```
 
-用持久化 Chrome 上下文（`channel: 'chrome'`），监听 `/aweme/v1/web/aweme/post/` 响应，滚动到底加载全部，按 `aweme_id` 去重。**增量更新**：把新抓的 `aweme_id` 和已有清单对比，只处理新增的。
+**浏览器两种打开方式，默认自动择优：**
+
+| 模式 | 做法 | 什么时候用 |
+|---|---|---|
+| `cdp`（默认先试） | 接管本机**已在运行**且带 `--remote-debugging-port` 的 Chrome，从 `DevToolsActivePort` 读 ws 地址直连 | 用户日常 Chrome 就登录着抖音 → 免扫码，最快 |
+| `persist`（回落） | `launchPersistentContext(.udd)` 起独立 profile | 没开调试端口；首次加 `--headful` 手动登录一次，之后无头可跑 |
+
+`--cdp-only` 强制只接管（失败即报错），`--no-cdp` 强制只开新 profile。两者共用逻辑在 `scripts/lib_browser.js`。
+
+监听 `/aweme/v1/web/aweme/post/` 响应，滚动到底加载全部，按 `aweme_id` 去重。**增量更新**：把新抓的 `aweme_id` 和已有清单对比，只处理新增的（`download_media.js --known manifest.json`）。
 
 ### Step 3 · 下载 + 抽音频（直链签名有时效）
 
 ```bash
-node scripts/download_media.js <sec_uid> posts.json [输出目录]
+node scripts/download_media.js <sec_uid> [输出目录] [--cdp|--no-cdp] [--known manifest.json]
 ```
 
 **必须抓到就立刻下载**，不能先存 URL 以后再下（会过期，下载到 0KB / ffmpeg 报 `Invalid data found`）。
@@ -119,8 +131,9 @@ python scripts/cleanup.py [工作目录] --apply   # 确认后真正删除
 
 | 脚本 | 用途 |
 |---|---|
+| `scripts/lib_browser.js` | 共用浏览器层：CDP 接管 ↔ 持久化 profile 自动择优、登录墙移除、滚动收集 |
 | `scripts/resolve_user.js` | 抖音号 → sec_uid（走 iesdouyin 公开接口） |
-| `scripts/fetch_posts.js` | Playwright 拦接口抓作品列表，按 id 去重 |
+| `scripts/fetch_posts.js` | 拦接口抓作品列表，按 id 去重，支持 `--cdp` / `--known` |
 | `scripts/download_media.js` | 抓到即下载 mp4 + 抽 mp3 + 抽关键帧，写 manifest |
 | `scripts/make_groups.py` | 拼接音频分组，生成时间偏移表 |
 | `scripts/split_transcript.py` | 按偏移把批量转写切回单条逐字稿（兼容双层 JSON） |
@@ -141,3 +154,4 @@ python scripts/cleanup.py [工作目录] --apply   # 确认后真正删除
 | `references/pitfalls.md` | 实测踩坑全记录：直链过期、双层 JSON、0 秒视频、风控 |
 | `references/asr-corrections.md` | 专有名词错词校正表（阿姆氏/TRIN/Anthropic 等） |
 | `references/article-template.md` | 长文独立 + 短评按周合并的成文结构与选题建议模板 |
+| `references/parallel-writing.md` | 几十条时切成 6-7 条一组给并行子 agent 写稿：分工原则、prompt 模板、一致性收尾 |

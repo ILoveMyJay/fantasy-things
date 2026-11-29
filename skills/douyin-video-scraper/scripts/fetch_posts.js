@@ -1,40 +1,33 @@
-// 抓取抖音用户全部作品列表：真实 Chrome 打开主页，拦截 /aweme/v1/web/aweme/post/ 响应。
-// 用法: node scripts/fetch_posts.js <sec_uid> [输出json] [--headful] [--max N]
-// 首次: npm install playwright-core（需本机已装 Google Chrome）
+// 抓取抖音用户全部作品列表：打开真实 Chrome，拦截页面自身的 /aweme/v1/web/aweme/post/ 响应。
+// 用法: node scripts/fetch_posts.js <sec_uid> [输出json] [--headful] [--max N] [--cdp|--no-cdp|--cdp-only]
 //
 // 关键：不逆向签名。页面自己带合法签名请求接口，我们只在旁边监听响应。
-const { chromium } = require('playwright-core');
-const path = require('path');
+//
+// 浏览器模式（默认 auto）：
+//   先尝试接管本机正在运行、且带 --remote-debugging-port 的 Chrome —— 登录态现成，不用扫码；
+//   接管不了再回落到独立的持久化 profile（.udd/），首次需要 --headful 手动登录一次。
 const fs = require('fs');
+const { openPage, dismissLoginWall, collectPosts, worksCount, POST_API } = require('./lib_browser');
 
 const args = process.argv.slice(2);
 const SU = args[0];
 if (!SU) {
-  console.error('用法: node scripts/fetch_posts.js <sec_uid> [输出json] [--headful] [--max N]');
+  console.error('用法: node scripts/fetch_posts.js <sec_uid> [输出json] [--headful] [--max N] [--cdp|--no-cdp|--cdp-only]');
   process.exit(1);
 }
 const positional = args.filter((a) => !a.startsWith('--')).slice(1);
 const OUT = positional[0] || 'posts.json';
 const HEADFUL = args.includes('--headful');
+const CDP = args.includes('--no-cdp') ? 'never' : args.includes('--cdp-only') ? 'only' : 'auto';
 const maxIdx = args.indexOf('--max');
 const MAX = maxIdx >= 0 ? parseInt(args[maxIdx + 1], 10) : 0;
-const UDD = path.join(__dirname, '..', '.udd'); // 持久化浏览器用户数据，保留登录态
 
 (async () => {
-  const ctx = await chromium.launchPersistentContext(UDD, {
-    channel: 'chrome',
-    headless: !HEADFUL,
-    viewport: { width: 1440, height: 950 },
-    args: ['--disable-blink-features=AutomationControlled', '--start-maximized'],
-  });
-  const page = ctx.pages()[0] || (await ctx.newPage());
-  await page.addInitScript(() => {
-    Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-  });
+  const { page, mode, close } = await openPage({ headful: HEADFUL, cdp: CDP });
 
   const pool = new Map(); // aweme_id -> aweme，天然去重
   page.on('response', async (res) => {
-    if (!/aweme\/v1\/web\/aweme\/post/.test(res.url())) return;
+    if (!POST_API.test(res.url())) return;
     try {
       const j = await res.json();
       (j.aweme_list || []).forEach((a) => pool.set(a.aweme_id, a));
@@ -46,27 +39,30 @@ const UDD = path.join(__dirname, '..', '.udd'); // 持久化浏览器用户数�
   try {
     await page.goto(url, { waitUntil: 'commit', timeout: 60000 });
   } catch (e) {
-    console.log('goto 提示:', e.message.split('\n')[0]);
+    console.log('goto 提示:', String(e.message).split('\n')[0]);
   }
-  await page.waitForTimeout(9000);
+  await page.waitForTimeout(7000);
+  await dismissLoginWall(page);
 
-  // 滚动到底加载全部。若首屏就有登录墙，用 --headful 手动登录一次（登录态存 .udd）。
-  let idle = 0;
-  for (let i = 0; i < 30; i++) {
-    const before = pool.size;
-    await page.mouse.wheel(0, 4000);
-    await page.waitForTimeout(2500); // 频率控制：间隔 >= 2s
-    if (pool.size === before) idle++; else idle = 0;
-    if (idle >= 4) break;             // 连续 4 次无新增，认为到底
-    if (MAX && pool.size >= MAX) break;
-  }
+  const total = await worksCount(page);
+  console.log('页面显示作品数:', total || '未知', '| 浏览器模式:', mode);
+
+  await collectPosts(page, pool, { max: MAX });
+
   console.log('页面标题:', await page.title());
-  await ctx.close().catch(() => {});
+  await close();
 
   const rows = [...pool.values()].sort((a, b) => b.create_time - a.create_time);
   fs.writeFileSync(OUT, JSON.stringify(rows, null, 1), 'utf8');
   console.log('完成：抓到', rows.length, '条 ->', OUT);
+  if (total && rows.length < parseInt(total, 10)) {
+    console.warn(`警告：页面显示 ${total} 条，实际抓到 ${rows.length} 条。多半是没登录（未登录只放行首屏 19 条）。`);
+    console.warn('      处理：关掉所有 Chrome → 用带 --remote-debugging-port 的方式重开并登录，或加 --headful 用持久化 profile 登录一次。');
+  }
   if (rows.length === 0) {
     console.warn('警告：0 条。检查 sec_uid 是否正确，或加 --headful 登录后重试。');
   }
-})().catch((e) => { console.error('ERR', e.message); process.exit(2); });
+})().catch((e) => {
+  console.error('ERR', e.message);
+  process.exit(2);
+});
