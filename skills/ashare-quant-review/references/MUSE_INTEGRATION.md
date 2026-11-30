@@ -38,8 +38,9 @@ python scripts/verify_news_ddx.py --check-dry-powder --format markdown
 | :--- | :--- | :--- | :--- |
 | **1. 盘前早报融合 (08:35)** | `35 8 * * 1-5` | `python scripts/run_quant_suite.py --format markdown` | 与 Muse「每日早报」合并：核对隔夜美股 SOX/纳指、日韩开盘共振、昨日完整 T+1 两融余额与今日支撑阻力位 |
 | **2. 盘初出清检查 (09:50)** | `50 9 * * 1-5` | `python scripts/verify_news_ddx.py --codes 159516,588200,588000,510300,002371,688012,300308,300502 --script B` | 避开前 15 分钟竞价噪点，检验早盘高开后核心龙头与赛道 ETF 是真承接还是诱多出货 |
-| **3. 尾盘交易决策 (14:10)** | `10 14 * * 1-5` | `python scripts/run_quant_suite.py --format markdown` | 全天最重要下单窗口！判断全天量能、双创 TCR 与 ETF 是否进入 `🟢 回踩舒适区` |
-| **4. 收盘清算归档 (15:10)** | `10 15 * * 1-5` | `python scripts/run_quant_suite.py --format markdown --save ./reports/daily.md` | 锁定全天最终 DDX、期指收盘基差与中信席位变化，同步更新次日回踩挂单价 |
+| **3. 午间 S 级快扫 (12:45⭐)** | `45 12 * * 1-5` | `python scripts/fetch_news_catalyst.py --midday-alert` | 专抓“朝会午发”国常会/平准基金等 S 级重磅通稿（实测新浪 7×24 12:22 秒发），无大事静默，命中则立刻唤醒干柴池，留足 15 分钟在 13:00 前布局 |
+| **4. 尾盘交易决策 (14:10)** | `10 14 * * 1-5` | `python scripts/run_quant_suite.py --format markdown` | 全天最重要下单窗口！判断全天量能、双创 TCR 与 ETF 是否进入 `🟢 回踩舒适区` |
+| **5. 收盘清算归档 (15:10)** | `10 15 * * 1-5` | `python scripts/run_quant_suite.py --format markdown --save ./reports/daily.md` | 锁定全天最终 DDX、期指收盘基差与中信席位变化，同步更新次日回踩挂单价 |
 
 > **防骚扰原则**：平时交易日只在上述 4 个节点主动推送；盘中其余时间**仅当**出现 `S级政策突发` 或 `持仓/关注标的触发红牌出货/绿牌舒适区` 时才弹窗提醒。
 
