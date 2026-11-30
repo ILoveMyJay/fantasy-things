@@ -344,27 +344,142 @@ def get_fomc_info():
 
 
 # ---------------------------------------------------------------------------
+#  全球科技与亚太联动共振 + 双轴宏观状态机（严禁伪造默认值）
+# ---------------------------------------------------------------------------
+
+def get_global_tech_apac():
+    """拉取隔夜美股科技/半导体(IXIC/SOX/SPX)与亚太实时指数(日经225/韩国KOSPI/恒指)"""
+    global_map = {}
+
+    try:
+        url = 'https://hq.sinajs.cn/list=gb_ixic,gb_sox,gb_inx'
+        req = urllib.request.Request(url, headers={
+            'Referer': 'https://finance.sina.com.cn',
+            'User-Agent': 'Mozilla/5.0'
+        })
+        with urllib.request.urlopen(req, timeout=4) as resp:
+            txt = resp.read().decode('gbk', errors='ignore')
+        key_names = {'gb_ixic': ('IXIC', '纳斯达克'), 'gb_sox': ('SOX', '费城半导体'), 'gb_inx': ('SPX', '标普500')}
+        for line in txt.strip().split('\n'):
+            for sk, (code, cname) in key_names.items():
+                if sk in line and '="' in line:
+                    p = line.split('="')[1].split('";')[0].split(',')
+                    if len(p) > 2 and p[1]:
+                        global_map[code] = {
+                            'name': cname,
+                            'price': round(float(p[1]), 2),
+                            'pct_chg': round(float(p[2]), 2),
+                        }
+    except Exception as e:
+        print(f"[WARN] 新浪美股科技指数拉取失败: {e}", file=sys.stderr)
+
+    apac_secids = {
+        'N225': ('100.N225', '日经225'),
+        'KS11': ('100.KS11', '韩国KOSPI'),
+        'HSI': ('100.HSI', '恒生指数'),
+    }
+    for code, (secid, cname) in apac_secids.items():
+        try:
+            url = f'https://push2.eastmoney.com/api/qt/stock/get?secid={secid}&fields=f58,f43,f170'
+            req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+            with urllib.request.urlopen(req, timeout=4) as resp:
+                d = json.loads(resp.read().decode()).get('data') or {}
+            if d.get('f43') is not None and d.get('f170') is not None:
+                global_map[code] = {
+                    'name': cname,
+                    'price': round(float(d['f43']) / 100.0, 2),
+                    'pct_chg': round(float(d['f170']) / 100.0, 2),
+                }
+        except Exception:
+            pass
+
+    sox_pct = global_map.get('SOX', {}).get('pct_chg')
+    ks_pct = global_map.get('KS11', {}).get('pct_chg')
+    n225_pct = global_map.get('N225', {}).get('pct_chg')
+
+    if sox_pct is None and ks_pct is None and n225_pct is None:
+        resonance = "N/A（全球联动接口暂不可用）"
+    elif (sox_pct or 0.0) >= 2.0 and ((ks_pct or 0.0) >= 1.5 or (n225_pct or 0.0) >= 1.2):
+        resonance = "🔥 全球芯片与亚太强势共振（强风险偏好支撑）"
+    elif (sox_pct or 0.0) <= -2.0 and ((ks_pct or 0.0) <= -1.5 or (n225_pct or 0.0) <= -1.2):
+        resonance = "❄️ 全球科技同步杀跌（外围风险偏好承压）"
+    else:
+        resonance = "⚖️ 全球与亚太温和分化"
+
+    return {'indices': global_map, 'resonance_label': resonance}
+
+
+def evaluate_dual_axis_regime(us_10y, global_tech, policy_level=0):
+    """
+    双轴宏观状态机：打破单一美债利率偏见
+    policy_level: 0=常规静默, 1=产业扶持, 2=降准降息/两融松绑, 3=国常会/平准基金级稳市
+    """
+    sox_pct = (global_tech.get('indices') or {}).get('SOX', {}).get('pct_chg')
+    ks_pct = (global_tech.get('indices') or {}).get('KS11', {}).get('pct_chg')
+
+    if us_10y is None:
+        ext_pressure = "未知"
+    elif us_10y >= 4.5:
+        ext_pressure = "高压"
+    elif us_10y >= 3.8:
+        ext_pressure = "中性"
+    else:
+        ext_pressure = "宽松"
+
+    policy_desc_map = {
+        0: "常规静默期",
+        1: "局部产业扶持",
+        2: "货币/两融流动性松绑",
+        3: "最高层级稳市（类平准基金级别）",
+    }
+    p_desc = policy_desc_map.get(policy_level, "常规静默期")
+
+    if policy_level >= 2 and ext_pressure == "高压":
+        regime = "⚡ 内外博弈对冲期（国内强政策硬顶美债高压 → 以内资波段/回踩低吸为主，忌单边看空清仓，亦忌高潮追高）"
+    elif policy_level >= 2:
+        regime = "🚀 政策与流动性共振主升期（积极把握主线回调买点）"
+    elif ext_pressure == "高压" and (sox_pct or 0.0) >= 2.0 and (ks_pct or 0.0) >= 1.5:
+        regime = "🌤️ 高利率钝化+全球科技修复期（美债压制边际减弱，紧跟全球半导体/AI主线节奏）"
+    elif ext_pressure == "高压":
+        regime = "🛡️ 外围高利率压制期（控制仓位，逢高防守，静待政策催化或地量缩量信号）"
+    else:
+        regime = "⚖️ 宏观常态均衡期"
+
+    return {
+        'external_rate_status': ext_pressure,
+        'policy_level': policy_level,
+        'policy_desc': p_desc,
+        'regime_summary': regime,
+    }
+
+
+# ---------------------------------------------------------------------------
 #  主入口
 # ---------------------------------------------------------------------------
 
-def fetch_macro_dashboard():
+def fetch_macro_dashboard(policy_level=0):
     """
-    看板 1 主入口：汇总外围宏观流动性全部指标
-
-    返回:
-        dict 包含 us_10y, cn_10y, spread_bp, usd_cnh, dxy, fomc 相关字段
+    看板 1 主入口：汇总外围宏观流动性、全球科技/亚太共振与双轴政策状态机
     """
     yields = get_macro_yields()
     fx = get_fx_and_dxy()
     fomc = get_fomc_info()
+    global_tech = get_global_tech_apac()
+    dual_axis = evaluate_dual_axis_regime(yields.get('us_10y'), global_tech, policy_level=policy_level)
 
     return {
         **yields,
         **fx,
         **fomc,
+        'global_tech_apac': global_tech,
+        'dual_axis_regime': dual_axis,
     }
 
 
 if __name__ == '__main__':
-    res = fetch_macro_dashboard()
+    import argparse
+    p = argparse.ArgumentParser()
+    p.add_argument('--policy-level', type=int, default=0, choices=[0, 1, 2, 3])
+    args = p.parse_args()
+    res = fetch_macro_dashboard(policy_level=args.policy_level)
     print(json.dumps(res, ensure_ascii=False, indent=2))

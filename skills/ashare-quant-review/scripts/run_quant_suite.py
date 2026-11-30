@@ -252,6 +252,20 @@ def generate_markdown_dashboard(data: dict) -> str:
     md.append(f"| **美元指数 (DXY)** | {dxy_str} | 强弱分水岭 103.5 | 全球风险资产流动性总阀门 |")
     md.append(f"| **下次美联储 FOMC 决议** | `{macro.get('next_meeting_date')}` | 剩余 `{macro.get('days_remaining')}` 天 | {'含点阵图重磅指引 (SEP)' if macro.get('has_dot_plot') else '常规例行决议'} |\n")
 
+    gt = macro.get('global_tech_apac') or {}
+    g_idx = gt.get('indices') or {}
+    if g_idx:
+        parts = []
+        for k in ['IXIC', 'SOX', 'SPX', 'N225', 'KS11', 'HSI']:
+            if k in g_idx:
+                it = g_idx[k]
+                ps = "+" if it['pct_chg'] > 0 else ""
+                parts.append(f"{it['name']} `{ps}{it['pct_chg']}%`")
+        md.append(f"> **全球科技与亚太共振**：{' ｜ '.join(parts)} → **{gt.get('resonance_label', '')}**")
+    da = macro.get('dual_axis_regime') or {}
+    if da:
+        md.append(f"> **双轴宏观状态机（政策烈度 {da.get('policy_level', 0)} 级：{da.get('policy_desc', '')}）**：{da.get('regime_summary', '')}\n")
+
     # =========================================================================
     # 看板 2: 大盘总量能、行业主线轮动与双创 TCR 拥挤度
     # =========================================================================
@@ -470,12 +484,13 @@ def generate_markdown_dashboard(data: dict) -> str:
 def main():
     parser = argparse.ArgumentParser(description="A股全维度量化态势与七大看板总调度引擎")
     parser.add_argument('--date', type=str, default=None, help="指定交易日期(YYYYMMDD)")
+    parser.add_argument('--policy-level', type=int, choices=[0, 1, 2, 3], default=0, help="国内政策托底烈度(0常规/1产业/2货币两融松绑/3国常会平准基金)")
     parser.add_argument('--format', type=str, choices=['json', 'markdown', 'all'], default='all', help="输出格式")
     parser.add_argument('--save', type=str, default=None, help="将 Markdown 报告保存到指定文件路径")
     args = parser.parse_args()
 
-    sys.stderr.write("[1/9] 正在拉取外围宏观流动性与中美利差...\n")
-    macro = fetch_macro_dashboard()
+    sys.stderr.write("[1/9] 正在拉取外围宏观流动性、全球科技亚太共振与中美利差...\n")
+    macro = fetch_macro_dashboard(policy_level=args.policy_level)
 
     sys.stderr.write("[2/9] 正在获取大盘总量能、核心宽基指数与双创 TCR...\n")
     tech = fetch_tech_volume_dashboard()

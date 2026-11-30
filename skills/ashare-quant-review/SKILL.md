@@ -123,6 +123,12 @@ graph TD
 - **🔵 蓝灯（右侧回踩确认）**：自动扫描近 6 日突破型大阳线（科创50 $\ge 5\%$ / 创业板 $\ge 4\%$ / 上证 $\ge 2\%$），自动计算并监测**大阳线中轨** `=(昨收+阳线收盘)/2`；在 T+1~T+5 回踩稳守中轨上方 + TCR 降温至 `25%~37.5%` + 炸板率 `<35%` 时自动亮蓝灯提示低吸；
 - **🔴 红灯（过热/风控警戒）**：TCR `> 40%` 虹吸过热、炸板率 `> 38%`、中信主动做空或有效跌破大阳线中轨时立即亮红灯拦截追高。
 
+### 扩展引擎：🧪 消息剧本 × 主力 DDX 秒级验毒 CLI 与弱市干柴池 (`verify_news_ddx.py`)
+面向 **7×24 AI Agent（如 Muse）** 的零依赖盘中实时验毒工具（完整接入与定时任务方案见 [`references/MUSE_INTEGRATION.md`](./references/MUSE_INTEGRATION.md)）：
+- **盘中快讯秒级验毒**：`python scripts/verify_news_ddx.py --names "中际旭创,通富微电,半导体设备ETF" --script B --title "催化摘要" --save-dry-powder`，自动输出五色红绿灯（`☠️借利好出货` / `🛑情绪高潮忌追` / `🧊弱市干柴` / `🔥真主线共振` / `🟢ETF舒适区`）；
+- **弱市干柴池一键激活**：下跌市出现 B 级硬核利好但股价未涨时自动归档至 [`references/dry_powder_pool.json`](./references/dry_powder_pool.json)，S 级政策拐点触发时运行 `--check-dry-powder` 一键扫描全池异动；
+- **宏观双轴与亚太共振**：`run_quant_suite.py --policy-level 0..3` 新增纳指/SOX/日经/KOSPI/恒指实时联动及政策烈度修正，消除单一美债指标偏见。
+
 ---
 
 ## 四、AI Agent 协作与研判规范（Agent Guidelines）
