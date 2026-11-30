@@ -2,25 +2,37 @@
 # -*- coding: utf-8 -*-
 """实时财经快讯与产业政策催化雷达 (fetch_news_catalyst.py)
 
-双权威源免密实盘直连（0 第三方依赖、亚秒级响应）：
-  1. 新浪财经 7x24 直播（焦点 tag=9 / A股 tag=10 / 宏观 tag=1）；
-  2. 东方财富 7x24 财经快讯（fastColumn=102，含红字重磅标记）。
+三权威源免密实盘直连（0 第三方依赖、亚秒级响应）：
+  1. 新浪财经 7x24 直播（焦点 tag=9 / A股 tag=10 / 宏观 tag=1，国内政策首发毫秒级）；
+  2. 东方财富 7x24 财经快讯（fastColumn=102，含红字重磅标记）；
+  3. 风向旗参考快讯 Telegram RSS（tg.i-c-a.su/rss/xhqcankao，海外芯片/AI/地缘独家精选，自动转北京时间 UTC+8）。
 
 功能：
-  - 实时拉取最新快讯（精确到秒级时间戳 + 原文可追溯链接）；
+  - 实时拉取最新快讯（精确到秒级北京时间 + 原文可追溯链接）；
   - 去重并过滤盘面纯播报噪音；
   - 基于确定性规则对“国产算力/半导体、宏观政策、AI科技、周期涨价、风险利空”打标计分；
+  - 支持 `--midday-alert` 午间 12:45 S 级“朝会午发”政策快扫静默预警；
   - 输出结构化催化摘要供三级红绿灯拐点信号引擎直接消费。
 """
 
 from __future__ import annotations
 
+import argparse
+import email.utils
 import json
 import re
 import sys
 import urllib.request
-from datetime import datetime
+import xml.etree.ElementTree as ET
+from datetime import datetime, timezone, timedelta
 from typing import Any
+
+BJ_TZ = timezone(timedelta(hours=8))
+
+S_LEVEL_POLICY_KEYWORDS: tuple[str, ...] = (
+    "国常会", "国务院常务会议", "政治局会议", "平准基金", "中央汇金",
+    "融资保证金", "最低保证金比例", "降准", "降息", "印花税", "特别国债",
+)
 
 # ---------------------------------------------------------------------------
 # 确定性催化主题与极性词典
@@ -148,6 +160,49 @@ def _fetch_eastmoney_fastnews(page_size: int = 40) -> list[dict[str, Any]]:
     return items
 
 
+def _fetch_fengxiangqi_rss(limit: int = 15) -> list[dict[str, Any]]:
+    """直连风向旗参考快讯 Telegram RSS 镜像，自动换算为北京时间(UTC+8)"""
+    url = "https://tg.i-c-a.su/rss/xhqcankao"
+    items: list[dict[str, Any]] = []
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+        )
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            raw_xml = resp.read().decode("utf-8", errors="ignore")
+        root = ET.fromstring(raw_xml)
+        for it in root.findall(".//item")[:limit]:
+            raw_title = _strip_html(it.findtext("title") or "").replace("[Media]", "").strip()
+            raw_desc = _strip_html(it.findtext("description") or "")
+            link = (it.findtext("link") or "https://t.me/s/xhqcankao").strip()
+            pub_raw = (it.findtext("pubDate") or "").strip()
+            bj_time = ""
+            if pub_raw:
+                try:
+                    dt = email.utils.parsedate_to_datetime(pub_raw)
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    bj_time = dt.astimezone(BJ_TZ).strftime("%Y-%m-%d %H:%M:%S")
+                except Exception:
+                    bj_time = pub_raw[:19]
+            title = raw_title or raw_desc[:55]
+            if not title:
+                continue
+            items.append({
+                "time": bj_time,
+                "source": "风向旗TG",
+                "title": title[:80],
+                "summary": (raw_desc or title)[:160],
+                "url": link,
+                "is_important": True,  # 人工精选高信噪比频道
+                "raw_tags": ["海外精选"],
+            })
+    except Exception as e:
+        sys.stderr.write(f"[WARN] 风向旗TG RSS拉取失败(已降级): {e}\n")
+    return items
+
+
 def _classify_and_score(item: dict[str, Any]) -> dict[str, Any] | None:
     """对单条快讯执行去噪、主题打标、极性判定与催化权重打分。"""
     full_text = f"{item.get('title', '')} {item.get('summary', '')}"
@@ -218,9 +273,15 @@ def fetch_news_catalyst_dashboard(
             sources_ok.append("东方财富7x24")
             raw_items.extend(em_items)
 
+        fxq_items = _fetch_fengxiangqi_rss(limit=15)
+        if fxq_items:
+            sources_ok.append("风向旗TG")
+            raw_items.extend(fxq_items)
+
     # 去重（按规范化标题前 22 字）
     seen: set[str] = set()
     scored: list[dict[str, Any]] = []
+    s_level_alerts: list[dict[str, Any]] = []
     for it in raw_items:
         key = re.sub(r"\W+", "", it.get("title", ""))[:22]
         if not key or key in seen:
@@ -229,6 +290,10 @@ def fetch_news_catalyst_dashboard(
         res = _classify_and_score(it)
         if res is not None:
             scored.append(res)
+            title_txt = res.get("title", "")
+            # S 级突发仅匹配标题关键词，过滤软文广告噪音
+            if any(k in title_txt for k in S_LEVEL_POLICY_KEYWORDS) and "主动ETF" not in title_txt:
+                s_level_alerts.append(res)
 
     scored.sort(key=lambda x: (x["score"], x.get("time", "")), reverse=True)
     top_catalysts = scored[:top_n]
@@ -271,6 +336,7 @@ def fetch_news_catalyst_dashboard(
         "tech_catalyst_count": len(tech_pos),
         "policy_catalyst_count": len(policy_pos),
         "tech_catalyst_active": tech_catalyst_active,
+        "s_level_policy_alerts": s_level_alerts[:5],
         "top_catalysts": top_catalysts,
         "catalyst_summary": summary,
         "status": status,
@@ -278,4 +344,19 @@ def fetch_news_catalyst_dashboard(
 
 
 if __name__ == "__main__":
-    print(json.dumps(fetch_news_catalyst_dashboard(), ensure_ascii=False, indent=2))
+    parser = argparse.ArgumentParser(description="三源实时财经快讯与S级政策快扫")
+    parser.add_argument("--midday-alert", action="store_true", help="12:45午间S级政策快扫模式（无重大政策时静默单行输出）")
+    args = parser.parse_args()
+    dash = fetch_news_catalyst_dashboard()
+    if args.midday_alert:
+        # 仅筛选最近 2 小时内的 S 级突发政策（避免午间 12:45 重复播报早盘前旧闻）
+        cutoff = (datetime.now() - timedelta(hours=2)).strftime("%Y-%m-%d %H:%M:%S")
+        alerts = [a for a in (dash.get("s_level_policy_alerts") or []) if (a.get("time") or "") >= cutoff]
+        if alerts:
+            print(f"🚨 【S级重大政策突发告警 | {dash['fetch_time']}】近2小时命中 {len(alerts)} 条一级政策催化（建议立即唤醒干柴池 `verify_news_ddx.py --check-dry-powder`）：")
+            for a in alerts:
+                print(f"- `{a['time']}` [{a['source']}] **{a['title']}** ({a.get('url', '')})")
+        else:
+            print(f"✅ 【午间静默快扫 | {dash['fetch_time']}】已扫描三源（{', '.join(dash['sources'])}）共 {dash['raw_scanned_count']} 条快讯，近2小时暂无 S 级突发政策。")
+    else:
+        print(json.dumps(dash, ensure_ascii=False, indent=2))

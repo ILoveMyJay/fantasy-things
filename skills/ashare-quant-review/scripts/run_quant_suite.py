@@ -202,6 +202,37 @@ def generate_markdown_dashboard(data: dict) -> str:
                     )
             md.append("")
 
+        # 📅 重要政策/事件日历倒计时 & 窗口前 1~3 日 × 情绪极度冰点预警
+        pw = signals.get("policy_window") or {}
+        if pw:
+            md.append("### 📅 重要政策/事件窗口日历 & 冰点拐点预警\n")
+            if pw.get("is_critical_alert"):
+                md.append(f"> **{pw.get('banner')}**")
+                md.append(f"> **执行建议**：{pw.get('action_hint')}\n")
+                ice_str = "；".join(
+                    f"{'✅' if c['hit'] else '⬜'}{c['name']}({c['detail']})"
+                    for c in (pw.get("freezing_checks") or [])
+                )
+                md.append(f"- **极度冰点核验（`{pw.get('freezing_hits', 0)}/4`）**：{ice_str}\n")
+            else:
+                md.append(f"- **窗口状态**：{pw.get('banner')}")
+                md.append(f"- **日历应对提示**：{pw.get('action_hint')}\n")
+
+            up_evs = pw.get("upcoming_events_14d") or []
+            if up_evs:
+                md.append("| 日期 | 倒计时(交易日) | 级别 | 窗口状态 | 事件内容 | 关联板块 |")
+                md.append("| :---: | :---: | :---: | :---: | :--- | :--- |")
+                for ev in up_evs:
+                    td = ev.get("trading_days_left")
+                    td_str = "**今日生效**" if td == 0 else f"`T-{td}交易日`"
+                    w_flag = "⚡ **政策窗口(<=3日)**" if ev.get("in_policy_window") else "常规追踪"
+                    sec_str = "、".join(ev.get("watch_sectors") or []) or "-"
+                    md.append(
+                        f"| `{ev.get('date')}` | {td_str} | **`{ev.get('tier')}`** | {w_flag} | "
+                        f"{ev.get('title')} | {sec_str} |"
+                    )
+                md.append("")
+
     # =========================================================================
     # 顶部总览：今日大盘形势一页总览
     # =========================================================================
@@ -251,6 +282,20 @@ def generate_markdown_dashboard(data: dict) -> str:
     md.append(f"| **离岸人民币 (USD/CNH)** | {usdcnh_str} | 警戒 7.30 / 顺风 7.15 | 反映外资日内汇率与风险偏好 |")
     md.append(f"| **美元指数 (DXY)** | {dxy_str} | 强弱分水岭 103.5 | 全球风险资产流动性总阀门 |")
     md.append(f"| **下次美联储 FOMC 决议** | `{macro.get('next_meeting_date')}` | 剩余 `{macro.get('days_remaining')}` 天 | {'含点阵图重磅指引 (SEP)' if macro.get('has_dot_plot') else '常规例行决议'} |\n")
+
+    gt = macro.get('global_tech_apac') or {}
+    g_idx = gt.get('indices') or {}
+    if g_idx:
+        parts = []
+        for k in ['IXIC', 'SOX', 'SPX', 'N225', 'KS11', 'HSI']:
+            if k in g_idx:
+                it = g_idx[k]
+                ps = "+" if it['pct_chg'] > 0 else ""
+                parts.append(f"{it['name']} `{ps}{it['pct_chg']}%`")
+        md.append(f"> **全球科技与亚太共振**：{' ｜ '.join(parts)} → **{gt.get('resonance_label', '')}**")
+    da = macro.get('dual_axis_regime') or {}
+    if da:
+        md.append(f"> **双轴宏观状态机（政策烈度 {da.get('policy_level', 0)} 级：{da.get('policy_desc', '')}）**：{da.get('regime_summary', '')}\n")
 
     # =========================================================================
     # 看板 2: 大盘总量能、行业主线轮动与双创 TCR 拥挤度
@@ -470,12 +515,13 @@ def generate_markdown_dashboard(data: dict) -> str:
 def main():
     parser = argparse.ArgumentParser(description="A股全维度量化态势与七大看板总调度引擎")
     parser.add_argument('--date', type=str, default=None, help="指定交易日期(YYYYMMDD)")
+    parser.add_argument('--policy-level', type=int, choices=[0, 1, 2, 3], default=0, help="国内政策托底烈度(0常规/1产业/2货币两融松绑/3国常会平准基金)")
     parser.add_argument('--format', type=str, choices=['json', 'markdown', 'all'], default='all', help="输出格式")
     parser.add_argument('--save', type=str, default=None, help="将 Markdown 报告保存到指定文件路径")
     args = parser.parse_args()
 
-    sys.stderr.write("[1/9] 正在拉取外围宏观流动性与中美利差...\n")
-    macro = fetch_macro_dashboard()
+    sys.stderr.write("[1/9] 正在拉取外围宏观流动性、全球科技亚太共振与中美利差...\n")
+    macro = fetch_macro_dashboard(policy_level=args.policy_level)
 
     sys.stderr.write("[2/9] 正在获取大盘总量能、核心宽基指数与双创 TCR...\n")
     tech = fetch_tech_volume_dashboard()
@@ -541,7 +587,10 @@ def main():
         'sentiment_label': sentiment_label,
     }
     full_data['executive_summary'] = build_executive_summary(full_data)
-    full_data['traffic_light'] = evaluate_traffic_light_signals(full_data)
+    ref_date_iso = None
+    if args.date and len(args.date) == 8 and args.date.isdigit():
+        ref_date_iso = f"{args.date[:4]}-{args.date[4:6]}-{args.date[6:8]}"
+    full_data['traffic_light'] = evaluate_traffic_light_signals(full_data, ref_date=ref_date_iso)
 
     markdown_report = generate_markdown_dashboard(full_data)
 
