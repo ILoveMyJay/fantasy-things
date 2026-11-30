@@ -18,7 +18,7 @@ import concurrent.futures
 import json
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -31,11 +31,12 @@ from fetch_confirm_factors import backfill_cffex_basis, backfill_option_pcr, fet
 from fetch_tactical_radar import (
     detect_anchor_bullish_candle,
     evaluate_traffic_lights,
+    fetch_global_tech_apac_observation,
     fetch_news_catalyst_radar,
     fetch_sector_rotation,
 )
 from fetch_tech_timing import fetch_tech_timing_dashboard
-from stock_gate import evaluate_stock_watchlist
+from stock_gate import evaluate_stock_watchlist, load_custom_watchlist_codes
 
 
 def _fmt(v: Any, suffix: str = "") -> str:
@@ -65,7 +66,40 @@ def render_markdown(payload: Dict[str, Any]) -> str:
         f"| 触发源 `{dec['fastlane_tag']}` | {dec['hysteresis_note']}"
     )
     lines.append(f"- **【双创风格仓位】**：**`{dec['style_position_pct']:.0f}%`** — {dec['style_state']}")
-    lines.append(f"- **【战术红绿灯】**：**{dec['traffic_light']}**\n")
+    lines.append(f"- **【战术红绿灯】**：**{dec['traffic_light']}**")
+    notify_flag = "🔔 建议立即提醒" if tl.get("should_notify") else "🔕 静默观察"
+    lines.append(f"- **【定时任务推送开关】**：`{notify_flag}`（{tl.get('notify_reason', '常规状态')}）\n")
+
+    # 📅 重要政策/事件窗口日历 & 冰点拐点预警（L2 战术日历层，零污染 L1）
+    pw = tl.get("policy_window") or {}
+    if pw:
+        lines.append("### 📅 重要政策/事件窗口日历 & 冰点拐点预警")
+        if pw.get("is_critical_alert"):
+            lines.append(f"> **{pw.get('banner')}**")
+            lines.append(f"> **执行建议**：{pw.get('action_hint')}\n")
+            ice_str = "；".join(
+                f"{'✅' if c['hit'] else '⬜'}{c['name']}({c['detail']})"
+                for c in (pw.get("freezing_checks") or [])
+            )
+            lines.append(f"- **实证冰点核验（`{pw.get('freezing_hits', 0)}/4`，已剔除证伪 Em）**：{ice_str}\n")
+        else:
+            lines.append(f"- **窗口状态**：{pw.get('banner')}")
+            lines.append(f"- **日历提示**：{pw.get('action_hint')}\n")
+
+        up_evs = pw.get("upcoming_events_14d") or []
+        if up_evs:
+            lines.append("| 日期 | 倒计时(交易日) | 级别 | 窗口状态 | 事件内容 | 关联板块 |")
+            lines.append("| :---: | :---: | :---: | :---: | :--- | :--- |")
+            for ev in up_evs:
+                td = ev.get("trading_days_left")
+                td_str = "**今日生效**" if td == 0 else f"`T-{td}交易日`"
+                w_flag = "⚡ **政策窗口(<=3日)**" if ev.get("in_policy_window") else "常规追踪"
+                sec_str = "、".join(ev.get("watch_sectors") or []) or "-"
+                lines.append(
+                    f"| `{ev.get('date')}` | {td_str} | **`{ev.get('tier')}`** | {w_flag} | "
+                    f"{ev.get('title')} | {sec_str} |"
+                )
+            lines.append("")
 
     if dec.get("date_warnings"):
         lines.append("> 🚨 **跨日污染拦截警告**：" + "；".join(dec["date_warnings"]) + "\n")
@@ -127,8 +161,8 @@ def render_markdown(payload: Dict[str, Any]) -> str:
             )
     lines.append("")
 
-    # 3. 7x24 双源催化新闻雷达
-    lines.append("## 3. 7×24 双源实时财经催化雷达（新浪 + 东财）")
+    # 3. 7x24 三源催化新闻雷达
+    lines.append("## 3. 7×24 三源实时财经催化雷达（新浪 + 东财 + 风向旗TG）")
     if news.get("top_catalysts"):
         lines.append(f"> 扫描 `{news['raw_scanned_count']}` 条，命中高相关 `{news['relevant_count']}` 条（来源：{', '.join(news['sources'])}）\n")
         for it in news["top_catalysts"][:6]:
@@ -157,8 +191,16 @@ def render_markdown(payload: Dict[str, Any]) -> str:
     lines.append(
         f"- **纯观测资金背景**：两融余额 {_fmt(mg.get('total_margin_yi'), '亿')} (5D {_fmt(mg.get('margin_5d_chg_pct'), '%')}) | "
         f"中美10Y利差 {_fmt(my.get('cn_us_spread_bp'), 'bp')} (60D变化 {_fmt(my.get('spread_chg_60d_bp'), 'bp')}) | "
-        f"19-ETF加仓指数 {_fmt(e19.get('index_value'))}\n"
+        f"19-ETF加仓指数 {_fmt(e19.get('index_value'))}"
     )
+    gt = payload.get("global_tech_apac") or {}
+    gt_idx = gt.get("indices") or {}
+    if gt_idx:
+        gt_parts = " | ".join(
+            f"{v['name']} `{v['pct_chg']:+.2f}%`" for _, v in gt_idx.items() if v.get("pct_chg") is not None
+        )
+        lines.append(f"- **外围科技/亚太共振（纯观测，权重 0.0）**：{gt.get('resonance_label', '')} — {gt_parts}")
+    lines.append("")
 
     # 5. Phase 2 个股趋势与买前风控闸门（若运行）
     if stocks and stocks.get("results"):
@@ -191,18 +233,20 @@ def run_daily_pipeline(
     auto_backfill: bool = True,
     db_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
         f_tech = ex.submit(fetch_tech_timing_dashboard)
         f_confirm = ex.submit(fetch_confirm_dashboard, db_path, auto_backfill)
         f_news = ex.submit(fetch_news_catalyst_radar)
         f_sec = ex.submit(fetch_sector_rotation)
         f_anc = ex.submit(detect_anchor_bullish_candle)
+        f_gt = ex.submit(fetch_global_tech_apac_observation)
 
         tech = f_tech.result()
         confirm = f_confirm.result()
         news = f_news.result()
         sectors = f_sec.result()
         anchor = f_anc.result()
+        global_tech_apac = f_gt.result()
 
     # 拿到 tech 的 hs300_ext_ma20_pct 后再算 breadth 场景分类（确保 BLOWOFF_EUPHORIA 精准判定）
     breadth = fetch_breadth_tcr_dashboard(
@@ -221,7 +265,40 @@ def run_daily_pipeline(
         "traffic_lights": traffic_lights,
         "news": news,
         "sectors": sectors,
+        "global_tech_apac": global_tech_apac,
     }
+
+
+def _resolve_stock_codes(stocks_arg: str) -> Tuple[List[str], List[Dict[str, str]]]:
+    if stocks_arg.strip().lower() == "watchlist":
+        return load_custom_watchlist_codes()
+    return [x.strip() for x in stocks_arg.split(",") if x.strip()], []
+
+
+def render_stock_gate_markdown(stocks: Dict[str, Any], skipped_etfs: Optional[List[Dict[str, str]]] = None) -> str:
+    lines: List[str] = []
+    lines.append(f"## Phase 2 个股趋势与买前风控闸门（耦合 L1 仓位 `{stocks.get('l1_target_position_pct', 0):.0f}%`）")
+    lines.append("| 代码 / 名称 | 现价(涨跌) | 周/日趋势 | 20D/60D RS(vs300) | 形态识别 | 1D/5D主力(亿) | 止损价(距离) | 盈亏比 | 建议仓位 | 闸门裁决 |")
+    lines.append("| :--- | :---: | :---: | :---: | :--- | :---: | :---: | :---: | :---: | :--- |")
+    for s in stocks.get("results") or []:
+        if s.get("status") != "OK":
+            lines.append(f"| `{s['code']}` {s.get('name','')} | - | - | - | - | - | - | - | 0% | **{s.get('verdict')}** |")
+            continue
+        rs_s = f"{s.get('rs20_hs300_pct', 'N/A')}% / {s.get('rs60_hs300_pct', 'N/A')}%"
+        stp_s = f"`{s['stop_loss']}` (`-{s['stop_dist_pct']}%`)"
+        fl_s = f"{_fmt(s.get('main_flow_1d_yi'))} / {_fmt(s.get('main_flow_5d_yi'))}"
+        lines.append(
+            f"| `{s['code']}` {s['name']} | `{s['price']}` ({s.get('pct_chg')}%) | "
+            f"`{s['weekly_signal']}/{s['daily_signal']}` | `{rs_s}` | {'；'.join(s['setups'])} | "
+            f"{fl_s} | {stp_s} | `{s['rr_ratio']}` | **`{s['suggested_pos_pct']}%`** | **{s['verdict']}** |"
+        )
+        reasons = s.get("veto_reasons") or s.get("watch_reasons")
+        if reasons:
+            lines.append(f"  - *{s['name']} 提示*：{'；'.join(reasons)}")
+    if skipped_etfs:
+        etf_str = "、".join(f"`{e['code']}` {e['name']}" for e in skipped_etfs)
+        lines.append(f"\n> 🛡️ **ETF 防火墙提示**：自选池中的宽基/行业 ETF（{etf_str}）已自动移出个股 DDX 闸门，请直接参考 L1/L3 指数仓位与 BIAS5 舒适区。")
+    return "\n".join(lines)
 
 
 def main() -> None:
@@ -268,7 +345,7 @@ def main() -> None:
         return
 
     if args.mode == "stock":
-        codes = [x.strip() for x in args.stocks.split(",") if x.strip()]
+        codes, skipped_etfs = _resolve_stock_codes(args.stocks)
         l1_p = args.l1_pos
         if l1_p is None:
             conn = get_conn()
@@ -278,13 +355,16 @@ def main() -> None:
             finally:
                 conn.close()
         res = evaluate_stock_watchlist(codes, l1_target_pos=l1_p)
-        print(json.dumps(res, ensure_ascii=False, indent=2))
+        if args.format == "markdown":
+            print(render_stock_gate_markdown(res, skipped_etfs=skipped_etfs))
+        else:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
         return
 
     # daily or full
     payload = run_daily_pipeline(hysteresis_k=args.k, save=not args.no_save, auto_backfill=not args.no_backfill)
     if args.mode == "full":
-        codes = [x.strip() for x in args.stocks.split(",") if x.strip()]
+        codes, _ = _resolve_stock_codes(args.stocks)
         if not codes:
             # 自动联动今日领涨前 3 行业的领涨股（绝不硬编码自选股）
             codes = [

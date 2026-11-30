@@ -99,19 +99,54 @@ def _fetch_stock_quote_tencent(code: str) -> Dict[str, Any]:
     return {}
 
 
+def _parse_emh5_main_flow_yi(d: Optional[Dict[str, Any]]) -> Optional[float]:
+    """解析东财 emdatah5 主力净流入 = f137(超大单) + f140(大单)（单位：亿元）。"""
+    if not isinstance(d, dict) or d.get("f137") is None:
+        return None
+    def _v(x: Any) -> float:
+        return float(x) / 1e8 if x not in (None, "-", "") else 0.0
+    return round(_v(d.get("f137")) + _v(d.get("f140")), 2)
+
+
+def load_custom_watchlist_codes(path: Optional[Path] = None) -> Tuple[List[str], List[Dict[str, str]]]:
+    """加载 config/custom_stocks.json 中的用户核心自选池（自动分离个股与 ETF）。"""
+    p = path or (SKILL_ROOT / "config" / "custom_stocks.json")
+    stock_codes: List[str] = []
+    etf_items: List[Dict[str, str]] = []
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        items = raw.get("stocks") if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+        raw_etfs = raw.get("etf_watchlist") if isinstance(raw, dict) else []
+        for it in (list(items) + list(raw_etfs or [])):
+            code = normalize_stock_code(it.get("code") if isinstance(it, dict) else str(it))
+            name = (it.get("name") or code) if isinstance(it, dict) else code
+            if not code:
+                continue
+            if is_etf_or_fund(code):
+                if not any(e["code"] == code for e in etf_items):
+                    etf_items.append({"code": code, "name": name})
+            elif code not in stock_codes:
+                stock_codes.append(code)
+    except Exception as e:
+        sys.stderr.write(f"[stock_gate] load custom watchlist failed: {e}\n")
+    return stock_codes, etf_items
+
+
 def _fetch_stock_main_flow(code: str) -> Dict[str, Optional[float]]:
-    """东财 emdatah5 当日主力净流入 + push2his 3D/5D 主力累计（亿元），严禁伪造。"""
+    """东财 emdatah5 当日主力净流入 (f137超大单 + f140大单) + push2his 3D/5D 主力累计（亿元），严禁伪造。"""
     market = "1" if code.startswith(("6", "9")) else "0"
     secid = f"{market}.{code}"
     out: Dict[str, Optional[float]] = {"main_flow_1d_yi": None, "main_flow_3d_yi": None, "main_flow_5d_yi": None}
 
     try:
-        url = f"https://emdatah5.eastmoney.com/dc/ZJLX/getZJLXData?secid={secid}&fields=f57,f58,f137"
+        url = f"https://emdatah5.eastmoney.com/dc/ZJLX/getZJLXData?secid={secid}&fields=f57,f58,f137,f140"
         req = urllib.request.Request(url, headers={**HEADERS, "Referer": "https://emdatah5.eastmoney.com/"})
         with urllib.request.urlopen(req, timeout=4) as r:
             d = (json.loads(r.read().decode("utf-8")).get("data") or {})
-            if d.get("f137") is not None:
-                out["main_flow_1d_yi"] = round(float(d["f137"]) / 1e8, 2)
+            mf = _parse_emh5_main_flow_yi(d)
+            if mf is not None:
+                out["main_flow_1d_yi"] = mf
     except Exception:
         pass
 
@@ -233,6 +268,19 @@ def evaluate_single_stock_gate(
     is_vcp = (vcp_ratio <= 0.72) and (px >= hi20 * 0.92) and ma20_rising
     is_ma_pullback = (-2.5 <= ext_ma20_pct <= 5.5) and ma20_rising and (px >= ma20 * 0.975)
 
+    # 极致缩量地量（Volume Dry-up）：仅作纯观察标签，绝不单独加分或放行买点（严防下跌中继接飞刀）
+    vol_ma20 = float(v.tail(20).mean()) if len(v) >= 20 else 0.0
+    vol_cur = float(v.iloc[-1])
+    vol_min20 = float(v.tail(20).min()) if len(v) >= 20 else vol_cur
+    vol_ratio_ma20 = round(vol_cur / vol_ma20, 2) if vol_ma20 > 1e-9 else 1.0
+    day_ret = float(pct_s.iloc[-1]) if pd.notna(pct_s.iloc[-1]) else 0.0
+    is_volume_dryup = (
+        vol_ma20 > 0
+        and vol_ratio_ma20 <= 0.55
+        and vol_cur <= vol_min20 * 1.12
+        and (-2.5 <= day_ret <= 3.0)
+    )
+
     setups: List[str] = []
     if anchor_mid is not None and anchor_holding:
         setups.append(f"稳守大阳线中轨({anchor_mid})")
@@ -240,6 +288,8 @@ def evaluate_single_stock_gate(
         setups.append("回踩MA10/20趋势支撑")
     if is_vcp:
         setups.append(f"VCP波动收敛(ATR5/20={vcp_ratio})")
+    if is_volume_dryup:
+        setups.append(f"🧊极致缩量地量(量比20日={vol_ratio_ma20},仅观察待右侧放量翻多)")
     if not setups:
         setups.append("常规运行/无典型低吸形态")
 
@@ -341,6 +391,8 @@ def evaluate_single_stock_gate(
         "rs60_hs300_pct": rs60_hs300,
         "rs20_style_pct": rs20_style,
         "setups": setups,
+        "vol_ratio_ma20": vol_ratio_ma20,
+        "is_volume_dryup": is_volume_dryup,
         "turnover_yi": turnover_yi,
         "turnover_rate": turnover_rate,
         "main_flow_1d_yi": f1,

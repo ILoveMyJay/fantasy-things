@@ -26,8 +26,14 @@ from cockpit_engine import (
 )
 from db_store import fetch_ledger_recent, get_conn
 from fetch_breadth_tcr import calc_intraday_progress, classify_breadth_scenario_cockpit, compute_breadth_and_tcr
-from fetch_tactical_radar import detect_anchor_bullish_candle, evaluate_traffic_lights
-from stock_gate import evaluate_single_stock_gate
+from fetch_tactical_radar import (
+    _parse_fengxiangqi_xml,
+    detect_anchor_bullish_candle,
+    evaluate_traffic_lights,
+    fetch_news_catalyst_radar,
+)
+from policy_calendar import compute_trading_days_between, evaluate_policy_window_alert
+from stock_gate import _parse_emh5_main_flow_yi, evaluate_single_stock_gate, load_custom_watchlist_codes
 
 
 # =============================================================================
@@ -352,3 +358,105 @@ def test_stock_gate_blocks_overextended_chase():
     )
     assert "VETO" in res["verdict"]
     assert any("追高" in r for r in res["veto_reasons"])
+
+
+# =============================================================================
+# 5. v1.1 同步升级：政策窗口×情绪冰点、风向旗TG三源快讯、主力f137+f140与极致缩量地量
+# =============================================================================
+
+def test_policy_window_trading_day_countdown_and_1126_freezing_replay():
+    """回放 2026-11-26：距 11-30 降两融生效精确 2 交易日 + 实证情绪冰点(零Em) -> 触发高优拐点预警。"""
+    assert compute_trading_days_between("2026-11-26", "2026-11-30") == 2
+    assert compute_trading_days_between("2026-11-30", "2026-11-30") == 0
+
+    b_ice = {
+        "trade_date": "2026-11-26",
+        "tcr_double_tech": 19.8,
+        "tcr_pct120": 12.0,
+        "median_pct": -1.85,
+        "median_cum_5d": -5.2,
+        "adv_ratio": 19.0,
+        "vol_ratio_prev": 0.72,
+    }
+    cf_ice = {
+        "cffex_basis": {"ic_ann_roll": -19.5},
+        "erp": {"zscore": 1.1},
+        "option_pcr": {"signal": "BEAR"},
+    }
+    pw = evaluate_policy_window_alert(breadth=b_ice, confirm=cf_ice, ref_date="2026-11-26")
+    assert pw["status"] == "CRITICAL_INFLECTION_WATCH"
+    assert pw["is_critical_alert"] is True
+    assert pw["should_notify"] is True
+    assert pw["freezing_hits"] >= 3
+
+    # 验证联动 evaluate_traffic_lights 强制拉起 should_notify（且不改动 L1 状态机）
+    tl = evaluate_traffic_lights(
+        breadth=b_ice, confirm=cf_ice, tech={}, anchor={"has_anchor": False, "status": "no_recent_anchor"},
+        news={"tech_catalyst_active": False}, ref_date="2026-11-26",
+    )
+    assert tl["should_notify"] is True
+    assert "⚡" in tl["primary_light"]
+
+
+def test_policy_window_does_not_false_trigger_on_1130_rally():
+    """验证 2026-11-30 暴涨日(TCR=45.73%, 中位数+3.02%) 不误报冰点反转预警。"""
+    b_rally = {"trade_date": "2026-11-30", "tcr_double_tech": 45.73, "median_pct": 3.02, "adv_ratio": 90.0, "vol_ratio_prev": 1.16}
+    cf_rally = {"cffex_basis": {"ic_ann_roll": -17.0}, "erp": {"zscore": 0.2}, "option_pcr": {"signal": "NEUTRAL"}}
+    pw = evaluate_policy_window_alert(breadth=b_rally, confirm=cf_rally, ref_date="2026-11-30")
+    assert pw["is_critical_alert"] is False
+    assert pw["extreme_freezing"] is False
+    assert pw["status"] == "WINDOW_APPROACHING"
+
+
+def test_fengxiangqi_rss_utc8_parsing_and_s_level_policy_alert():
+    """验证风向旗 TG RSS 的 +0300 -> UTC+8 精确时区转换及 S 级突发政策捕获。"""
+    sample_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title>国常会部署类平准基金稳市机制</title>
+        <description>国务院常务会议强调研究建立稳市平准机制，支持资本市场高质量发展</description>
+        <link>https://t.me/xhqcankao/99999</link>
+        <pubDate>Fri, 27 Nov 2026 07:22:31 +0300</pubDate>
+      </item>
+    </channel></rss>"""
+    parsed = _parse_fengxiangqi_xml(sample_xml)
+    assert len(parsed) == 1
+    assert parsed[0]["source"] == "风向旗TG"
+    assert parsed[0]["time"] == "2026-11-27 12:22:31"
+
+    radar = fetch_news_catalyst_radar(injected_items=parsed)
+    assert len(radar["s_level_policy_alerts"]) == 1
+    assert radar["policy_catalyst_count"] >= 1
+
+
+def test_stock_gate_emh5_f137_plus_f140_main_flow_sum():
+    """验证东财 emdatah5 主力净流入精确等于 f137(超大单) + f140(大单)。"""
+    assert _parse_emh5_main_flow_yi({"f137": -1030000000, "f140": 230000000}) == -8.0
+    assert _parse_emh5_main_flow_yi({"f137": 500000000, "f140": None}) == 5.0
+    assert _parse_emh5_main_flow_yi({}) is None
+
+
+def test_stock_gate_volume_dryup_is_observational_only_and_never_passes_downtrend():
+    """验证极致缩量地量(Volume Dry-up)能正确标注观察标签，但绝不能绕过日K未翻多门禁放行 PASS！"""
+    df_down = _make_trending_stock(n=260, trend=-0.0025)
+    # 最后一天模拟极端地量十字星（成交量骤降至 20 日均量 35%）
+    df_down.loc[df_down.index[-1], "volume"] = float(df_down["volume"].tail(20).mean()) * 0.35
+    df_down.loc[df_down.index[-1], "close"] = float(df_down["close"].iloc[-2]) * 1.005
+
+    res = evaluate_single_stock_gate(
+        "002156", "通富微电", df_down,
+        quote={"turnover_yi": 20.0, "turnover_rate": 2.5, "circ_cap_yi": 600.0},
+        l1_target_pos=0.5,
+    )
+    assert res["is_volume_dryup"] is True
+    assert any("极致缩量地量" in s for s in res["setups"])
+    assert "PASS" not in res["verdict"]  # 下跌趋势中地量绝不能直接放行 PASS
+
+
+def test_custom_watchlist_loader_separates_stocks_and_etfs():
+    """验证 config/custom_stocks.json 能正确加载用户 23 只自选股并自动分离 ETF。"""
+    stocks, etfs = load_custom_watchlist_codes()
+    assert len(stocks) >= 20
+    assert "002156" in stocks
+    assert all(not c.startswith(("51", "56", "58", "159")) for c in stocks)
+    assert any(e["code"] == "159516" for e in etfs)

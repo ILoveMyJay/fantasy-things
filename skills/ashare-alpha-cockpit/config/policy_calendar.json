@@ -1,0 +1,65 @@
+{
+  "description": "A股重要政策生效日、高层会议窗口与核心催化事件日历（支持定时任务自动计算剩余交易日，叠加情绪冰点时触发右侧拐点高优预警）",
+  "updated_at": "2026-11-30",
+  "window_rule": {
+    "alert_trading_days_before": 3,
+    "qualifying_tiers": ["S", "A"],
+    "qualifying_categories": ["policy_effective", "policy_meeting", "macro_liquidity"]
+  },
+  "events": [
+    {
+      "id": "margin_ratio_80_20261130",
+      "date": "2026-11-30",
+      "title": "沪深北交易所降低融资保证金最低比例（100%→80%）正式生效",
+      "tier": "S",
+      "category": "policy_effective",
+      "impact": "杠杆流动性显著松绑；生效前 1~3 交易日若叠加情绪冰点，极易配合稳市政策组合拳触发右侧拐点",
+      "watch_sectors": ["券商", "半导体", "科创50", "创业板"]
+    },
+    {
+      "id": "mrvl_earnings_20261202",
+      "date": "2026-12-02",
+      "title": "Marvell (MRVL) 财报发布（美东12/01盘后，北京时间12/02早间）",
+      "tier": "B",
+      "category": "market_catalyst",
+      "impact": "AI 光互联/DSP 与定制 ASIC 指引及收购 Lumentum 进展，直接扰动 A 股光通信情绪",
+      "watch_sectors": ["光模块", "通信设备", "ASIC"]
+    },
+    {
+      "id": "hstech_rebalance_20261207",
+      "date": "2026-12-07",
+      "title": "恒生科技指数季度调仓生效（含中际旭创 H 股等）",
+      "tier": "B",
+      "category": "market_catalyst",
+      "impact": "被动指数资金尾盘调仓窗口，警惕借利好兑现波动",
+      "watch_sectors": ["光模块", "港股科技"]
+    },
+    {
+      "id": "politburo_dec_20261208",
+      "date": "2026-12-08",
+      "title": "12月中央政治局会议与中央经济工作会议预期定调窗口",
+      "tier": "S",
+      "category": "policy_meeting",
+      "impact": "定调 2027 年财政赤字、货币宽松与新质生产力/国产算力方向，若会前 1~3 日出现情绪冰点需高度警惕政策脉冲",
+      "watch_sectors": ["宽基ETF", "半导体设备", "国产算力", "消费"]
+    },
+    {
+      "id": "fomc_dec_20261210",
+      "date": "2026-12-10",
+      "title": "美联储 FOMC 12月议息决议及点阵图（北京时间凌晨03:00）",
+      "tier": "A",
+      "category": "macro_liquidity",
+      "impact": "直接影响 10Y 美债收益率与全球科技估值分母，会前若极度杀跌易现利空出尽拐点",
+      "watch_sectors": ["半导体", "算力", "科创50", "恒生科技"]
+    },
+    {
+      "id": "cffex_delivery_20261218",
+      "date": "2026-12-18",
+      "title": "2026年12月股指期货（IF/IC/IM/IH2612）交割日",
+      "tier": "B",
+      "category": "market_catalyst",
+      "impact": "交割周基差收敛与移仓换月波动加大",
+      "watch_sectors": ["沪深300", "中证500", "中证1000"]
+    }
+  ]
+}
