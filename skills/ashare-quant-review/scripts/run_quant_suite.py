@@ -202,6 +202,37 @@ def generate_markdown_dashboard(data: dict) -> str:
                     )
             md.append("")
 
+        # 📅 重要政策/事件日历倒计时 & 窗口前 1~3 日 × 情绪极度冰点预警
+        pw = signals.get("policy_window") or {}
+        if pw:
+            md.append("### 📅 重要政策/事件窗口日历 & 冰点拐点预警\n")
+            if pw.get("is_critical_alert"):
+                md.append(f"> **{pw.get('banner')}**")
+                md.append(f"> **执行建议**：{pw.get('action_hint')}\n")
+                ice_str = "；".join(
+                    f"{'✅' if c['hit'] else '⬜'}{c['name']}({c['detail']})"
+                    for c in (pw.get("freezing_checks") or [])
+                )
+                md.append(f"- **极度冰点核验（`{pw.get('freezing_hits', 0)}/4`）**：{ice_str}\n")
+            else:
+                md.append(f"- **窗口状态**：{pw.get('banner')}")
+                md.append(f"- **日历应对提示**：{pw.get('action_hint')}\n")
+
+            up_evs = pw.get("upcoming_events_14d") or []
+            if up_evs:
+                md.append("| 日期 | 倒计时(交易日) | 级别 | 窗口状态 | 事件内容 | 关联板块 |")
+                md.append("| :---: | :---: | :---: | :---: | :--- | :--- |")
+                for ev in up_evs:
+                    td = ev.get("trading_days_left")
+                    td_str = "**今日生效**" if td == 0 else f"`T-{td}交易日`"
+                    w_flag = "⚡ **政策窗口(<=3日)**" if ev.get("in_policy_window") else "常规追踪"
+                    sec_str = "、".join(ev.get("watch_sectors") or []) or "-"
+                    md.append(
+                        f"| `{ev.get('date')}` | {td_str} | **`{ev.get('tier')}`** | {w_flag} | "
+                        f"{ev.get('title')} | {sec_str} |"
+                    )
+                md.append("")
+
     # =========================================================================
     # 顶部总览：今日大盘形势一页总览
     # =========================================================================
@@ -556,7 +587,10 @@ def main():
         'sentiment_label': sentiment_label,
     }
     full_data['executive_summary'] = build_executive_summary(full_data)
-    full_data['traffic_light'] = evaluate_traffic_light_signals(full_data)
+    ref_date_iso = None
+    if args.date and len(args.date) == 8 and args.date.isdigit():
+        ref_date_iso = f"{args.date[:4]}-{args.date[4:6]}-{args.date[6:8]}"
+    full_data['traffic_light'] = evaluate_traffic_light_signals(full_data, ref_date=ref_date_iso)
 
     markdown_report = generate_markdown_dashboard(full_data)
 

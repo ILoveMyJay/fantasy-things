@@ -14,6 +14,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from signal_engine import detect_anchor_bullish_candle, evaluate_traffic_light_signals
 from fetch_news_catalyst import fetch_news_catalyst_dashboard
+from policy_calendar import compute_trading_days_between, evaluate_policy_window_alert
 
 
 def _mock_klines_anchor_today():
@@ -139,6 +140,49 @@ class TestSignalEngineAndNews(unittest.TestCase):
         self.assertEqual(res["relevant_count"], 2)  # 午间涨停分析被去噪过滤
         self.assertTrue(res["tech_catalyst_active"])
         self.assertEqual(res["tech_catalyst_count"], 2)
+
+    def test_policy_window_trading_day_countdown(self):
+        """验证跨周末交易日倒计时：2026-11-26(周四) 距 2026-11-30(周一) 为精确 2 个交易日"""
+        self.assertEqual(compute_trading_days_between("2026-11-26", "2026-11-30"), 2)
+        self.assertEqual(compute_trading_days_between("2026-11-27", "2026-11-30"), 1)
+        self.assertEqual(compute_trading_days_between("2026-11-30", "2026-11-30"), 0)
+
+    def test_policy_window_plus_extreme_freezing_triggers_critical_alert(self):
+        """回放 2026-11-26 经典冰点：距 11-30 降两融生效剩 2 交易日 + 情绪极度冰点 -> 强制高优预警"""
+        no_anchor = {"has_anchor": False, "anchor_date": None, "days_since_anchor": None, "status": "no_recent_anchor", "status_note": "无", "levels": {}}
+        data = {
+            "tech_volume": {"tcr_double_tech": 19.8, "volume_trend": "SHRINKING", "vr_20": 68.5},
+            "market_sentiment": {"market_breadth": {"median_change_pct": -1.85, "advance_pct": 18.0}, "limit_structure": {"broken_board_rate": 25.0, "limit_down_count": 8}},
+            "sentiment_label": {"score": 24},
+            "cffex": {"basis_table": {"IC": {"annualized_discount_rate": -19.2}}, "citic_behavior": {"behavior_tag": "中性微调"}},
+            "etf_flows": {"total_flow": 15.0},
+            "leverage_margin": {"em_elasticity": {"em": 1.35, "index_pct_5d": -3.1}},
+            "news_catalyst": {"tech_catalyst_active": False},
+        }
+        pw = evaluate_policy_window_alert(data, ref_date="2026-11-26")
+        self.assertEqual(pw["status"], "CRITICAL_INFLECTION_WATCH")
+        self.assertTrue(pw["is_critical_alert"])
+        self.assertTrue(pw["should_notify"])
+        self.assertGreaterEqual(pw["freezing_hits"], 3)
+
+        # 验证即使三灯未满(灰灯)，policy_window 也能把主灯拉起高优预警并强制推送
+        sig = evaluate_traffic_light_signals(data, anchor_info=no_anchor, ref_date="2026-11-26")
+        self.assertTrue(sig["should_notify"])
+        self.assertIn("⚡", sig["primary_light"])
+
+    def test_policy_window_in_overheated_rally_does_not_false_trigger_freezing(self):
+        """验证 2026-11-30 暴涨日(TCR=45.7%, 中位数+3.02%) 不误报冰点拐点预警"""
+        data = {
+            "tech_volume": {"tcr_double_tech": 45.73, "volume_trend": "EXPANDING", "vr_20": 185.0},
+            "market_sentiment": {"market_breadth": {"median_change_pct": 3.02, "advance_pct": 90.0}},
+            "sentiment_label": {"score": 88},
+            "cffex": {"basis_table": {"IC": {"annualized_discount_rate": -17.0}}},
+            "leverage_margin": {"em_elasticity": {"em": 0.4, "index_pct_5d": 2.5}},
+        }
+        pw = evaluate_policy_window_alert(data, ref_date="2026-11-30")
+        self.assertFalse(pw["is_critical_alert"])
+        self.assertFalse(pw["extreme_freezing"])
+        self.assertEqual(pw["status"], "WINDOW_APPROACHING")
 
 
 if __name__ == "__main__":

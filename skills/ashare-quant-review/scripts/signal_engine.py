@@ -16,6 +16,8 @@ import urllib.request
 from datetime import datetime
 from typing import Any
 
+from policy_calendar import evaluate_policy_window_alert
+
 # 锚定大阳线判定阈值（满足任意宽基放量爆发即锁定）
 ANCHOR_THRESHOLDS: dict[str, tuple[str, float]] = {
     "sh000688": ("科创50", 5.0),
@@ -172,9 +174,12 @@ def detect_anchor_bullish_candle(
 def evaluate_traffic_light_signals(
     data: dict[str, Any],
     anchor_info: dict[str, Any] | None = None,
+    ref_date: str | None = None,
+    policy_window_override: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
-    三级红绿灯拐点信号核心评估器（确定性规则，零主观拍脑袋）。
+    三级红绿灯拐点信号核心评估器（确定性规则，零主观拍脑袋），
+    同时联动「政策/事件日历窗口前 1~3 交易日 × 情绪极度冰点」右侧拐点预警引擎。
     """
     tech = data.get("tech_volume") or {}
     sectors = data.get("sector_rotation") or {}
@@ -371,6 +376,28 @@ def evaluate_traffic_light_signals(
         should_notify = False
         notify_reason = "常规状态，无需打扰推送"
 
+    # =========================================================================
+    # 4. ⚡ 政策窗口前 1~3 交易日 × 情绪极度冰点右侧拐点预警联动
+    # =========================================================================
+    policy_window = (
+        policy_window_override
+        if policy_window_override is not None
+        else evaluate_policy_window_alert(data, ref_date=ref_date)
+    )
+    if policy_window.get("is_critical_alert"):
+        should_notify = True
+        pw_banner = policy_window.get("banner", "政策窗口叠加情绪极度冰点预警")
+        if primary_light.startswith("⚪"):
+            primary_light = "⚡ 政策窗口 × 情绪极度冰点预警（高度警惕右侧拐点）"
+            action_call = f"{pw_banner} {policy_window.get('action_hint', '')}".strip()
+            notify_reason = pw_banner
+        elif primary_light.startswith("🟢"):
+            primary_light = f"{primary_light} + ⚡ 政策窗口共振"
+            action_call = f"{action_call} 同时触发：{pw_banner}"
+            notify_reason = f"{notify_reason}；{pw_banner}"
+        else:
+            notify_reason = f"{notify_reason}；{pw_banner}"
+
     return {
         "primary_light": primary_light,
         "action_call": action_call,
@@ -380,4 +407,5 @@ def evaluate_traffic_light_signals(
         "blue": {"active": blue_active, "hits": blue_hits, "total": len(blue_checks), "checks": blue_checks},
         "red": {"active": red_active, "hits": red_hits, "total": len(red_checks), "checks": red_checks},
         "anchor_candle": anchor_info,
+        "policy_window": policy_window,
     }
