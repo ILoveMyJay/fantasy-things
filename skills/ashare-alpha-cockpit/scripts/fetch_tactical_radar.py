@@ -12,12 +12,30 @@ fetch_tactical_radar.py - L2/L3 战术拐点、3/4蓝灯中轨监测、双源7x2
 
 from __future__ import annotations
 
+import argparse
+import email.utils
 import json
 import re
 import sys
 import urllib.request
-from datetime import datetime
+import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from policy_calendar import evaluate_policy_window_alert
+
+BJ_TZ = timezone(timedelta(hours=8))
+
+S_LEVEL_POLICY_KEYWORDS = (
+    "国常会", "国务院常务会议", "政治局会议", "中央经济工作会议",
+    "平准基金", "类平准", "中央汇金", "降准", "降息",
+    "融资保证金", "两融保证金", "印花税", "特别国债", "稳市",
+)
 
 ANCHOR_THRESHOLDS: Dict[str, Tuple[str, float]] = {
     "sh000688": ("科创50", 5.0),
@@ -150,8 +168,10 @@ def evaluate_traffic_lights(
     tech: Dict[str, Any],
     anchor: Dict[str, Any],
     news: Dict[str, Any],
+    ref_date: Optional[str] = None,
+    policy_window_override: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """实证升级版三级红绿灯（已剔除证伪 Em，保留精确 3/4 蓝灯与 TCR>40%放量滞涨红灯）。"""
+    """实证升级版三级红绿灯（已剔除证伪 Em，保留精确 3/4 蓝灯、TCR>40%放量滞涨红灯，并联动政策窗口×情绪冰点预警）。"""
     tcr = breadth.get("tcr_double_tech")
     vol_r = breadth.get("vol_ratio_prev")
     brk_rate = breadth.get("broken_board_rate")
@@ -205,15 +225,40 @@ def evaluate_traffic_lights(
 
     if red_active:
         primary = "🔴 红灯风控"
+        should_notify = True
+        notify_reason = "触发 🔴 风控红灯（" + "；".join(x["name"] for x in r_checks if x["hit"]) + "）"
     elif blue_active:
         primary = "🔵 蓝灯确认(右侧回踩买点)"
+        should_notify = True
+        notify_reason = f"触发 🔵 3/4 右侧回踩蓝灯（稳守大阳线中轨，TCR={tcr}%）"
     elif green_active:
         primary = "🟢 绿灯左尾(恐慌试仓)"
+        should_notify = True
+        notify_reason = f"触发 🟢 左尾恐慌试仓信号（命中 {g_hits}/{len(g_checks)} 项）"
     else:
         primary = "⚪ 灰灯常规"
+        should_notify = False
+        notify_reason = "常规状态，无需打扰推送"
+
+    # 4. ⚡ L2 政策窗口前 1~3 交易日 × 情绪极度冰点预警（零污染 L1 状态机）
+    policy_window = (
+        policy_window_override
+        if policy_window_override is not None
+        else evaluate_policy_window_alert(breadth=breadth, confirm=confirm, ref_date=ref_date)
+    )
+    if policy_window.get("is_critical_alert"):
+        should_notify = True
+        pw_banner = policy_window.get("banner", "政策窗口叠加情绪极度冰点预警")
+        if primary.startswith("⚪"):
+            primary = "⚡ 政策窗口×情绪冰点高优预警(警惕右侧拐点)"
+            notify_reason = pw_banner
+        else:
+            notify_reason = f"{notify_reason}；{pw_banner}"
 
     return {
         "primary_light": primary,
+        "should_notify": should_notify,
+        "notify_reason": notify_reason,
         "tcr_froth_stagnation": tcr_froth_stag,
         "blue_light_3of4": blue_active,
         "broken_midpoint": mid_broken,
@@ -221,6 +266,7 @@ def evaluate_traffic_lights(
         "blue": {"active": blue_active, "hits": b_hits, "total": len(b_checks), "checks": b_checks},
         "red": {"active": red_active, "hits": r_hits, "total": len(r_checks), "checks": r_checks},
         "anchor_candle": anchor,
+        "policy_window": policy_window,
     }
 
 
@@ -234,8 +280,57 @@ def _extract_title_body(text: str) -> Tuple[str, str]:
     return (m.group(1).strip(), m.group(2).strip()) if m else (clean[:55], clean)
 
 
+def _fetch_fengxiangqi_rss(limit: int = 15) -> List[Dict[str, Any]]:
+    """直连风向旗参考快讯 Telegram RSS 镜像，自动换算为北京时间(UTC+8)。"""
+    url = "https://tg.i-c-a.su/rss/xhqcankao"
+    items: List[Dict[str, Any]] = []
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+        )
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            raw_xml = resp.read().decode("utf-8", errors="ignore")
+        items = _parse_fengxiangqi_xml(raw_xml, limit=limit)
+    except Exception as e:
+        sys.stderr.write(f"[fetch_tactical_radar] fenxiangqi TG RSS failed: {e}\n")
+    return items
+
+
+def _parse_fengxiangqi_xml(raw_xml: str, limit: int = 15) -> List[Dict[str, Any]]:
+    """纯函数解析风向旗 RSS XML 并将时区转换为 UTC+8（便于单元测试）。"""
+    items: List[Dict[str, Any]] = []
+    root = ET.fromstring(raw_xml)
+    for it in root.findall(".//item")[:limit]:
+        raw_title = _strip_html(it.findtext("title") or "").replace("[Media]", "").strip()
+        raw_desc = _strip_html(it.findtext("description") or "")
+        link = (it.findtext("link") or "https://t.me/s/xhqcankao").strip()
+        pub_raw = (it.findtext("pubDate") or "").strip()
+        bj_time = ""
+        if pub_raw:
+            try:
+                dt = email.utils.parsedate_to_datetime(pub_raw)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                bj_time = dt.astimezone(BJ_TZ).strftime("%Y-%m-%d %H:%M:%S")
+            except Exception:
+                bj_time = pub_raw[:19]
+        title = raw_title or raw_desc[:55]
+        if not title:
+            continue
+        items.append({
+            "time": bj_time,
+            "source": "风向旗TG",
+            "title": title[:80],
+            "summary": (raw_desc or title)[:160],
+            "url": link,
+            "is_important": True,
+        })
+    return items
+
+
 def fetch_news_catalyst_radar(injected_items: Optional[List[Dict[str, Any]]] = None, top_n: int = 8) -> Dict[str, Any]:
-    """新浪 7x24 + 东财 7x24 双权威免密快讯雷达。"""
+    """新浪 7x24 + 东财 7x24 + 风向旗 TG 三权威免密快讯雷达。"""
     if injected_items is not None:
         raw_items = list(injected_items)
         sources_ok = ["injected"]
@@ -288,8 +383,15 @@ def fetch_news_catalyst_radar(injected_items: Optional[List[Dict[str, Any]]] = N
         if em_cnt:
             sources_ok.append("东方财富7x24")
 
+        # 风向旗参考快讯 TG RSS（海外芯片/AI/地缘高信噪比精选）
+        tg_items = _fetch_fengxiangqi_rss(limit=15)
+        if tg_items:
+            raw_items.extend(tg_items)
+            sources_ok.append("风向旗TG")
+
     seen = set()
     scored = []
+    s_level_alerts: List[Dict[str, Any]] = []
     for it in raw_items:
         key = re.sub(r"\W+", "", it.get("title", ""))[:22]
         if not key or key in seen:
@@ -306,7 +408,11 @@ def fetch_news_catalyst_radar(injected_items: Optional[List[Dict[str, Any]]] = N
         is_exp = ("出口管制" in full_text or "限制出口" in full_text) and ("国产算力/半导体" in matched)
         pol = "外部约束/国产催化" if is_exp else ("利好催化" if pos > neg else ("风险利空" if neg > pos else "中性要闻"))
         score = len(matched) * 18 + (25 if it.get("is_important") else 0) + (pos + neg) * 8
-        scored.append({**it, "topics": matched or ["市场焦点"], "polarity": pol, "score": score})
+        rec = {**it, "topics": matched or ["市场焦点"], "polarity": pol, "score": score}
+        scored.append(rec)
+        title_txt = str(rec.get("title") or "")
+        if any(k in title_txt for k in S_LEVEL_POLICY_KEYWORDS) and "主动ETF" not in title_txt:
+            s_level_alerts.append(rec)
 
     scored.sort(key=lambda x: (x["score"], x.get("time", "")), reverse=True)
     tech_pos = [x for x in scored if ("国产算力/半导体" in x["topics"] or "AI与科技产业" in x["topics"]) and x["polarity"] in ("利好催化", "外部约束/国产催化")]
@@ -320,6 +426,7 @@ def fetch_news_catalyst_radar(injected_items: Optional[List[Dict[str, Any]]] = N
         "tech_catalyst_count": len(tech_pos),
         "policy_catalyst_count": len(pol_pos),
         "tech_catalyst_active": len(tech_pos) >= 1 or len(pol_pos) >= 2,
+        "s_level_policy_alerts": s_level_alerts[:5],
         "top_catalysts": scored[:top_n],
     }
 
@@ -382,3 +489,66 @@ def fetch_sector_rotation(top_n: int = 5) -> Dict[str, Any]:
         "top_inflow": [f for f in f_sorted[:top_n] if f["net_inflow_yi"] > 0],
         "top_outflow": [f for f in reversed(f_sorted[-top_n:]) if f["net_inflow_yi"] < 0],
     }
+
+
+def fetch_global_tech_apac_observation() -> Dict[str, Any]:
+    """L3 纯观测外围科技与亚太联动快照（权重 0.0，绝不污染 L1 投票）。"""
+    global_map: Dict[str, Dict[str, Any]] = {}
+    try:
+        url = "https://hq.sinajs.cn/list=gb_ixic,gb_sox,gb_inx"
+        req = urllib.request.Request(url, headers={"Referer": "https://finance.sina.com.cn", "User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=4) as resp:
+            txt = resp.read().decode("gbk", errors="ignore")
+        key_names = {"gb_ixic": ("IXIC", "纳斯达克"), "gb_sox": ("SOX", "费城半导体"), "gb_inx": ("SPX", "标普500")}
+        for line in txt.strip().split("\n"):
+            for sk, (code, cname) in key_names.items():
+                if sk in line and '="' in line:
+                    p = line.split('="')[1].split('";')[0].split(",")
+                    if len(p) > 2 and p[1]:
+                        global_map[code] = {"name": cname, "price": round(float(p[1]), 2), "pct_chg": round(float(p[2]), 2)}
+    except Exception:
+        pass
+
+    for code, (secid, cname) in {"N225": ("100.N225", "日经225"), "KS11": ("100.KS11", "韩国KOSPI"), "HSI": ("100.HSI", "恒生指数")}.items():
+        try:
+            url = f"https://push2.eastmoney.com/api/qt/stock/get?secid={secid}&fields=f58,f43,f170"
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=3) as resp:
+                d = json.loads(resp.read().decode()).get("data") or {}
+            if d.get("f43") is not None and d.get("f170") is not None:
+                global_map[code] = {"name": cname, "price": round(float(d["f43"]) / 100.0, 2), "pct_chg": round(float(d["f170"]) / 100.0, 2)}
+        except Exception:
+            pass
+
+    sox = (global_map.get("SOX") or {}).get("pct_chg")
+    ks = (global_map.get("KS11") or {}).get("pct_chg")
+    n225 = (global_map.get("N225") or {}).get("pct_chg")
+    if sox is None and ks is None and n225 is None:
+        resonance = "N/A（外围接口暂不可用）"
+    elif (sox or 0.0) >= 2.0 and ((ks or 0.0) >= 1.5 or (n225 or 0.0) >= 1.2):
+        resonance = "🔥 全球芯片与亚太强势共振"
+    elif (sox or 0.0) <= -2.0 and ((ks or 0.0) <= -1.5 or (n225 or 0.0) <= -1.2):
+        resonance = "❄️ 全球科技同步杀跌承压"
+    else:
+        resonance = "⚖️ 全球与亚太温和分化"
+    return {"indices": global_map, "resonance_label": resonance}
+
+
+if __name__ == "__main__":
+    if sys.platform == "win32":
+        sys.stdout.reconfigure(encoding="utf-8")
+    parser = argparse.ArgumentParser(description="ashare-alpha-cockpit 三源实时财经快讯与 12:45 午间 S 级政策快扫")
+    parser.add_argument("--midday-alert", action="store_true", help="12:45 午间 S 级突发政策快扫（近 2 小时无命中则静默单行输出）")
+    args = parser.parse_args()
+    dash = fetch_news_catalyst_radar()
+    if args.midday_alert:
+        cutoff = (datetime.now() - timedelta(hours=2)).strftime("%Y-%m-%d %H:%M:%S")
+        alerts = [a for a in (dash.get("s_level_policy_alerts") or []) if (a.get("time") or "") >= cutoff]
+        if alerts:
+            print(f"🚨 【S级重大政策突发告警 | {dash['fetch_time']}】近2小时命中 {len(alerts)} 条一级政策催化（建议立即唤醒干柴池 `verify_news_ddx.py --check-dry-powder`）：")
+            for a in alerts:
+                print(f"- `{a['time']}` [{a['source']}] **{a['title']}** ({a.get('url', '')})")
+        else:
+            print(f"✅ 【午间静默快扫 | {dash['fetch_time']}】已扫描三源（{', '.join(dash['sources'])}）共 {dash['raw_scanned_count']} 条快讯，近2小时暂无 S 级突发政策。")
+    else:
+        print(json.dumps(dash, ensure_ascii=False, indent=2))
