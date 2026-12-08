@@ -77,6 +77,36 @@ ASR 底层模型由所用 agent 决定（内置工具/Whisper/云 API），本 s
 
 成文按 `article-template.md` 的结构：长视频独立成篇，短评按自然周合并成「盘前日志」。
 
+### 特例：画面即内容型账号（起名 / 书法 / 公式板 / 纯表格）——跳过 ASR，直接 vision 读图
+
+有一类账号的**核心信息就是画面上的文字**，音频只是辅助口播甚至无关。典型：宝宝起名（名字卡片）、书法、手写推导、纯 Excel/行情截图。对这类账号，ASR 完全不适用（中文名字的读音会被识别成同音错字，生僻字更是全错），**不要浪费时间做转写**。
+
+识别特征：先抽 3 帧看一眼，如果画面是「大字 + 拼音/注音 + 寓意短句」这类静态卡片，立刻切到 vision 路线。
+
+高效做法（实测 57 条起名视频一次读完）：
+
+1. **双帧策略**：短视频常有固定结构——开头是需求/提问卡（f1，20% 处），中间转场（f2 模糊），结尾是答案/名字卡（f3，80% 处）。只抽 f1 + f3，跳过转场。
+2. **联系表批量读图**：把每条的 f3 缩略图拼成 3×3 九宫格（每格带 `#编号 日期` 标注），一次 vision 调用能读 9 张卡片，57 条只需 7 次调用。单张逐读要做 57 次，效率差一个数量级。
+
+   ```python
+   # 依赖 Pillow；每格 360px 宽，3x3 拼成 ~1080x1800
+   from PIL import Image, ImageDraw
+   CELL_W, COLS, ROWS = 360, 3, 3
+   sheet = Image.new('RGB', (CELL_W*COLS, 640*ROWS), 'white')
+   for i, m in enumerate(batch):  # batch = 9 条
+       img = Image.open(f"{m['base']}_f3.jpg").convert('RGB')
+       img.thumbnail((CELL_W, 640))
+       x, y = (i%COLS)*CELL_W, (i//COLS)*640
+       sheet.paste(img, (x, y))
+       ImageDraw.Draw(sheet).text((x+5, y+5), f"#{m['n']} {m['date']}", fill='black')
+   sheet.save('contact_name_1.jpg', quality=85)
+   ```
+   > 注意 Windows 上 agent 的 `python` 和 `pip` 可能不是同一个解释器（实测 python=3.13 / pip=3.14）。若 `import PIL` 失败，用 `py -3 script.py` 指定装了 Pillow 的解释器。
+
+3. **vision 读图 prompt**：要求逐格输出「编号 + 名字大字 + 拼音 + 寓意短句 + 推荐姓氏」，明确说"逐格读取不要遗漏"。
+4. **补漏**：转场帧命中导致卡片模糊时，在该条视频的 4/7/10/13/15 秒补抽 5 帧拼一排，让 vision 从多帧里挑清晰的。
+5. **成文**：按主题分组（男孩名 / 女孩名 / 姓氏定制 / 有出处），每组一个 Markdown 表格，字段 = 编号 + 日期 + 名字 + 拼音 + 寓意原文 + 推荐姓氏。名字和寓意**保留画面原文**，不要自行改写。
+
 ## Step 6 · 清理
 
 全部文章入库 ima 后，用 `cleanup.py` 删除本地 mp4/mp3/图片，只留文章、逐字稿、元数据、脚本。视频体积大（几十条可达数 GB），及时清理释放空间。默认 dry-run，确认后 `--apply`。

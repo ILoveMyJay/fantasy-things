@@ -5,7 +5,8 @@ description: >-
   提取画面里的公式/表格/程序输出等关键信息、整理成一篇篇可入库知识库的文章时使用。
   覆盖「抖音号 → sec_uid → 作品列表 → 下载视频 → 批量 ASR → 关键画面 → 结构化文章 → 入库 ima」全链路。
   触发词：采集抖音博主、抖音视频逐字稿、抖音内容整理、抖音视频转文章、抓取抖音作品列表、
-  douyin scraper、抖音选题素材。核心原则是不逆向签名，用真实 Chrome 拦截页面自身的接口响应。
+  douyin scraper、抖音选题素材、起名博主/书法博主等画面即内容型账号的批量读图。
+  核心原则是不逆向签名，用真实 Chrome 拦截页面自身的接口响应。
 ---
 
 # 抖音视频采集与结构化成文
@@ -37,6 +38,7 @@ description: >-
 |---|---|
 | 首次跑通一条短视频链路 | `references/pipeline.md` |
 | 批量采集 + 转写 + 成文 | `references/pipeline.md` + `references/article-template.md` |
+| **画面即内容型账号**（起名 / 书法 / 公式板 / 纯表格卡片） | `references/pipeline.md` 的 Step 5 特例节——**跳过 ASR，直接 vision 联系表读图** |
 | 一批 ≥12 条 / 总时长 ≥3 小时，要并行出稿 | `references/parallel-writing.md` |
 | 遇到报错、下载到 0KB、转写解析不出内容 | `references/pitfalls.md` |
 | ASR 专有名词错了要校正 | `references/asr-corrections.md` |
